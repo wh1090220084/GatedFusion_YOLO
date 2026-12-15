@@ -1,0 +1,99 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+
+# YOLO26 RGB-IR multimodal Oriented Bounding Boxes (OBB) model with P3/8 - P5/32 outputs.
+# Input is a single 6-channel tensor holding [RGB(0:3), IR(3:6)], so paired RGB-IR images are stacked channel-wise by
+# the dataset (`train_ir`/`val_ir` keys). Structure mirrors the multimodal reference (Multi-SFEM-IRAFAB-CIF-obb-ATAH):
+#   - two mirrored streams: RGB uses SFEM, IR uses IR_AFAB
+#   - CIFusion after each stage transition (P3/P4/P5) exchanges cross-modal information without merging the streams
+#   - ADD merges the two streams once per level, then a standard single-stream YOLO26 neck and the OBB26_ATAH head follow
+# Usage: yolo obb train model=yolo26n-multimodal-obb.yaml data=your-rgbir-obb.yaml imgsz=640
+
+# Parameters
+nc: 3 # number of classes (bridge / harbor / storage_tank), overridden by data.yaml nc at train time
+ch: 6 # input channels: concatenated RGB + IR
+end2end: True # whether to use end-to-end mode
+reg_max: 1 # DFL bins
+scales: # model compound scaling constants, i.e. 'model=yolo26n-multimodal-obb.yaml' will call this file with scale 'n'
+  # [depth, width, max_channels]
+  n: [0.50, 0.25, 1024]
+  s: [0.50, 0.50, 1024]
+  m: [0.50, 1.00, 512]
+  l: [1.00, 1.00, 512]
+  x: [1.00, 1.50, 512]
+
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, nn.Identity, []] # 0  6-channel input, kept so both streams read the same tensor
+  - [0, 1, ModalSlice, [0]] # 1  RGB(0:3)
+  - [0, 1, ModalSlice, [1]] # 2  IR(3:6)
+
+  # RGB stream
+  - [1, 1, Conv, [64, 3, 2]] # 3-P1/2
+  - [-1, 1, Conv, [128, 3, 2]] # 4-P2/4
+  - [-1, 2, SFEM, [128]] # 5  spatial-frequency enhancement
+  - [-1, 1, Conv, [256, 3, 2]] # 6-P3/8
+
+  # IR stream
+  - [2, 1, Conv, [64, 3, 2]] # 7-P1/2
+  - [-1, 1, Conv, [128, 3, 2]] # 8-P2/4
+  - [-1, 2, IR_AFAB, [256, False, 0.25]] # 9  adaptive multi-kernel blocks
+  - [-1, 1, Conv, [256, 3, 2]] # 10-P3/8
+
+  # Cross-modal exchange (P3): 2c -> 2c, then split back into the two streams
+  - [[6, 10], 1, Concat, [1]] # 11
+  - [-1, 1, CIFusion, [0]] # 12
+  - [-1, 1, ModalSlice, [0]] # 13  RGB P3/8
+  - [12, 1, ModalSlice, [1]] # 14  IR P3/8
+
+  - [13, 2, C3k2, [512, False, 0.25]] # 15  RGB
+  - [-1, 1, Conv, [512, 3, 2]] # 16-P4/16
+  - [14, 2, C3k2, [512, False, 0.25]] # 17  IR
+  - [-1, 1, Conv, [512, 3, 2]] # 18-P4/16
+
+  # Cross-modal exchange (P4)
+  - [[16, 18], 1, Concat, [1]] # 19
+  - [-1, 1, CIFusion, [0]] # 20
+  - [-1, 1, ModalSlice, [0]] # 21  RGB P4/16
+  - [20, 1, ModalSlice, [1]] # 22  IR P4/16
+
+  - [21, 2, C3k2, [512, True]] # 23  RGB
+  - [-1, 1, Conv, [1024, 3, 2]] # 24-P5/32
+  - [22, 2, C3k2, [512, True]] # 25  IR
+  - [-1, 1, Conv, [1024, 3, 2]] # 26-P5/32
+
+  # Cross-modal exchange (P5)
+  - [[24, 26], 1, Concat, [1]] # 27
+  - [-1, 1, CIFusion, [0]] # 28
+  - [-1, 1, ModalSlice, [0]] # 29  RGB P5/32
+  - [28, 1, ModalSlice, [1]] # 30  IR P5/32
+
+  - [29, 2, C3k2, [1024, True]] # 31  RGB
+  - [-1, 1, SPPF, [1024, 5, 3, True]] # 32
+  - [-1, 2, C2PSA, [1024]] # 33
+  - [30, 2, C3k2, [1024, True]] # 34  IR
+  - [-1, 1, SPPF, [1024, 5, 3, True]] # 35
+  - [-1, 2, C2PSA, [1024]] # 36
+
+  # Merge the two streams once per detection level
+  - [[15, 17], 1, ADD, []] # 37  P3/8-small
+  - [[23, 25], 1, ADD, []] # 38  P4/16-medium
+  - [[33, 36], 1, ADD, []] # 39  P5/32-large
+
+# YOLO26n head
+head:
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 40
+  - [[-1, 38], 1, Concat, [1]] # 41  cat backbone P4
+  - [-1, 2, C3k2, [512, True]] # 42
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]] # 43
+  - [[-1, 37], 1, Concat, [1]] # 44  cat backbone P3
+  - [-1, 2, C3k2, [256, True]] # 45 (P3/8-small)
+
+  - [-1, 1, Conv, [256, 3, 2]] # 46
+  - [[-1, 42], 1, Concat, [1]] # 47  cat head P4
+  - [-1, 2, C3k2, [512, True]] # 48 (P4/16-medium)
+
+  - [-1, 1, Conv, [512, 3, 2]] # 49
+  - [[-1, 39], 1, Concat, [1]] # 50  cat backbone P5
+  - [-1, 1, C3k2, [1024, True, 0.5, True]] # 51 (P5/32-large)
+
+  - [[45, 48, 51], 1, OBB26, [nc, 1]] # 52  official OBB head (P3, P4, P5)
