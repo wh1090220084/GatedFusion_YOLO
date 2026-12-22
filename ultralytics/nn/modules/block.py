@@ -2503,7 +2503,7 @@ class SRReconGate(nn.Module):
         c1 (int): Channels of the fused P3 feature.
         mid (int): Hidden width of the shared decoder trunk (default 96).
         recon_w (float): Weight of the reconstruction auxiliary loss relative to the detection loss (default 0.5).
-        hidden (int): Hidden width of the DGFE channel-pooling MLP (default 32).
+        hidden (int): DGFE channel MLP width. Set to 0 for auxiliary reconstruction without feature gating.
         tau (float): Initial value of the learnable soft-binarisation threshold on the normalised difference maps.
     """
 
@@ -2522,6 +2522,9 @@ class SRReconGate(nn.Module):
         for head in (self.rgb_head, self.ir_head):
             nn.init.zeros_(head[-1].weight)
             nn.init.zeros_(head[-1].bias)  # sigmoid(0) = 0.5: starts at the mean grey level
+        if hidden == 0:
+            self.dgfe_spatial = None
+            return
         self.tau = nn.Parameter(torch.tensor(float(tau)))
         self.raw_temp = nn.Parameter(torch.tensor(math.log(math.expm1(9.0))))  # softplus(.) + 1 = 10 sharpness
         self.dgfe_spatial = nn.Conv2d(4, c1, 1)
@@ -2550,6 +2553,8 @@ class SRReconGate(nn.Module):
     def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
         """Gate the fused P3 feature with DGFE; inputs are ``[feat (B, c, H, W), img (B, 6, 4H, 4W)]``."""
         feat, img = x
+        if self.dgfe_spatial is None and not self.training:
+            return feat
         rgb_rec, ir_rec = self._reconstruct(feat)
         h, w = rgb_rec.shape[-2:]
         tgt = F.avg_pool2d(img.float(), kernel_size=img.shape[-2] // h)
@@ -2558,6 +2563,8 @@ class SRReconGate(nn.Module):
         recon = F.mse_loss(rgb_f, rgb_t) + F.mse_loss(ir_f, ir_t)
         if self.training and torch.is_grad_enabled():
             self._aux_loss = recon
+        if self.dgfe_spatial is None:
+            return feat
         d = torch.cat(((rgb_f - rgb_t).abs().mean(1, keepdim=True), (ir_f - ir_t).abs().mean(1, keepdim=True)), 1)
         if d.shape[-2:] != feat.shape[-2:]:
             d = F.adaptive_avg_pool2d(d, feat.shape[-2:])

@@ -1,0 +1,102 @@
+"""Robustness evaluation under missing / corrupted modalities on the DroneVehicle val split.
+
+Conditions:
+    full       : both RGB and IR
+    no_ir      : IR channels zeroed (RGB only at test time)
+    no_rgb     : RGB channels zeroed (IR only at test time)
+    noise_rgb  : RGB channels + N(0, 0.15) Gaussian noise
+    noise_ir   : IR channels + N(0, 0.15) Gaussian noise
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from ultralytics import YOLO
+
+CONDS = ["full", "no_ir", "no_rgb", "noise_rgb", "noise_ir"]
+MODELS = [
+    ("gated_v1", "runs/obb/mm_obb_n_640/weights/best.pt", "datasets/DroneVehicle/data.yaml"),
+    ("diffgated_v2", "runs/obb/obb_n_640-7/weights/best.pt", "datasets/DroneVehicle/data.yaml"),
+]
+
+
+def _make_patch(cond: str):
+    def patch(x):
+        if cond == "full":
+            return x
+        x = x.clone()
+        if cond == "no_ir":
+            x[:, 3:6] = 0
+        elif cond == "no_rgb":
+            x[:, 0:3] = 0
+        elif cond == "shift8":
+            x[:, 3:6] = torch.nn.functional.pad(x[:, 3:6, :, :-8], (8, 0))
+        elif cond == "noise_rgb":
+            x[:, 0:3] = (x[:, 0:3] + 0.15 * torch.randn_like(x[:, 0:3])).clamp(0, 1)
+        elif cond == "noise_ir":
+            x[:, 3:6] = (x[:, 3:6] + 0.15 * torch.randn_like(x[:, 3:6])).clamp(0, 1)
+        return x
+
+    return patch
+
+
+def run_one(name, weight, data, cond, split, batch, workers) -> dict:
+    model = YOLO(str(ROOT / weight))
+    inner = model.model
+    patch = _make_patch(cond)
+
+    calls = 0
+
+    def pre_hook(mod, args):
+        nonlocal calls
+        calls += 1
+        if len(args) == 0 or not torch.is_tensor(args[0]):
+            return None
+        return (patch(args[0]),) + tuple(args[1:])
+
+    def check_input(validator):
+        assert calls > 0, "Input perturbation was not applied"
+
+    def reset_count(validator):
+        nonlocal calls
+        calls = 0
+
+    model.add_callback("on_val_batch_start", reset_count)
+    model.add_callback("on_val_batch_end", check_input)
+    handle = inner.register_forward_pre_hook(pre_hook)
+    r = model.val(
+        data=str(ROOT / data), split=split, imgsz=640, batch=batch, workers=workers, plots=False, device=0,
+        project=str(ROOT / "runs/eval"), name=f"robust_{name}_{cond}_{split}", exist_ok=True, verbose=False,
+    )
+    rd = {k: float(v) for k, v in r.results_dict.items()}
+    handle.remove()
+    print(f"[{name}/{cond}] " + ", ".join(f"{k.split('/')[-1]}={v:.4f}" for k, v in rd.items()), flush=True)
+    return {"name": name, "cond": cond, "split": split, "results_dict": rd}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--split", default="val")
+    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--out", default="experiments/results/robustness.json")
+    ap.add_argument("--conds", nargs="+", default=CONDS)
+    args = ap.parse_args()
+    out = []
+    for name, weight, data in MODELS:
+        for cond in args.conds:
+            out.append(run_one(name, weight, data, cond, args.split, args.batch, args.workers))
+    p = ROOT / args.out
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
