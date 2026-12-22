@@ -1,6 +1,6 @@
 """Paired, fixed-threshold interventions on a frozen DroneVehicle model."""
+import argparse
 import hashlib
-import sys
 from pathlib import Path
 
 import cv2
@@ -14,7 +14,7 @@ from ultralytics.utils.ops import xyxyxyxy2xywhr
 
 
 @torch.inference_mode()
-def evaluate(root, run, count):
+def evaluate(root, run, count, mask_missing=False):
     torch.set_num_threads(4)
     cv2.setNumThreads(1)
     weight = root / "runs/obb" / run / "weights/best.pt"
@@ -25,7 +25,20 @@ def evaluate(root, run, count):
     paths = sorted((data / "images/val").glob("*.jpg"))
     sample = np.random.default_rng(42).choice(paths, count, replace=False)
     print(len(paths), hashlib.sha256(weight.read_bytes()).hexdigest(), flush=True)
-    out = Path("experiments/results") / f"paired_{run}_{count}.csv"
+    prefix = "paired"
+    if mask_missing:
+        # Mirror feature dropout for the zeroed RGB and IR inputs. The raw targets stay zero.
+        def mask_streams(module, args, output):
+            output = output.clone()
+            half = output.shape[1] // 2
+            output[1, :half] = 0
+            output[2, half:] = 0
+            return output
+
+        assert type(net.model[11]).__name__ == "Concat"
+        net.model[11].register_forward_hook(mask_streams)
+        prefix = "masked"
+    out = Path("experiments/results") / f"{prefix}_{run}_{count}.csv"
     with out.open("w") as f:
         print("image,condition,gate,gt,pred,tp", file=f)
         for i, path in enumerate(sample):
@@ -71,4 +84,9 @@ def evaluate(root, run, count):
 
 
 if __name__ == "__main__":
-    evaluate(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("run")
+    parser.add_argument("count", type=int)
+    parser.add_argument("--mask-missing", action="store_true", help="Zero the missing stream before P3 fusion.")
+    evaluate(**vars(parser.parse_args()))
