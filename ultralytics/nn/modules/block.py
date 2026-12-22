@@ -8,6 +8,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from ultralytics.utils.torch_utils import fuse_conv_and_bn
 
@@ -46,6 +47,11 @@ __all__ = (
     "CBLinear",
     "CIFusion",
     "ContrastiveHead",
+    "DiffGatedFusion",
+    "IRRefineFusion",
+    "SRReconGate",
+    "DySample",
+    "WeightedFusionConcat",
     "GatedFusion",
     "GhostBottleneck",
     "HGBlock",
@@ -2213,12 +2219,12 @@ class GatedFusion(nn.Module):
 
     A per-pixel, per-channel sigmoid gate predicts the RGB weight from the concatenated ``[RGB, IR]`` features; the IR
     weight is its complement, so the dominant modality is enhanced and the weaker one suppressed. The gate bias starts at
-    zero (weight 0.5), keeping both modalities symmetric at initialization, and the gate mean is stored in
-    ``gate_mean`` for monitoring training collapse toward a single modality.
+    zero (weight 0.5), keeping both modalities symmetric at initialization. The fusion projection is a standard ``Conv``
+    (Conv1x1 + BN + SiLU) so ``model.fuse()`` folds its BatchNorm into the convolution. Gate statistics are no longer
+    computed inside ``forward`` (which caused a device sync every step); call :meth:`gate_stats` explicitly when needed.
 
     Attributes:
         c (int): Channels of a single modality.
-        gate_mean (float): Mean RGB gate weight of the last forward pass.
 
     Examples:
         >>> m = GatedFusion(64)
@@ -2235,20 +2241,467 @@ class GatedFusion(nn.Module):
         super().__init__()
         self.c = c1
         self.gate = nn.Conv2d(2 * c1, c1, 1)  # sigmoid -> RGB weight, (1 - w) -> IR weight
-        nn.init.zeros_(self.gate.bias)  # w starts at 0.5 for both modalities
-        self.proj = nn.Sequential(nn.Conv2d(c1, c1, 1, bias=False), nn.BatchNorm2d(c1), nn.SiLU())
-        self.gate_mean = 0.5
+        nn.init.zeros_(self.gate.bias)  # w starts at ~0.5 for both modalities
+        self.proj = Conv(c1, c1, 1)  # Conv1x1 + BN + SiLU; BN folds into conv during model.fuse()
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        """Remap legacy ``proj.0.* / proj.1.*`` keys from the old Sequential(Conv2d, BN, SiLU) layout."""
+        legacy = {
+            f"{prefix}proj.0.weight": f"{prefix}proj.conv.weight",
+            f"{prefix}proj.1.weight": f"{prefix}proj.bn.weight",
+            f"{prefix}proj.1.bias": f"{prefix}proj.bn.bias",
+            f"{prefix}proj.1.running_mean": f"{prefix}proj.bn.running_mean",
+            f"{prefix}proj.1.running_var": f"{prefix}proj.bn.running_var",
+            f"{prefix}proj.1.num_batches_tracked": f"{prefix}proj.bn.num_batches_tracked",
+        }
+        for old_key, new_key in legacy.items():
+            if old_key in state_dict and new_key not in state_dict:
+                state_dict[new_key] = state_dict.pop(old_key)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Fuse concatenated [RGB, IR] features of shape (B, 2c, H, W) into (B, c, H, W)."""
         rgb, ir = x.chunk(2, 1)
         w = self.gate(x).sigmoid()
-        self.gate_mean = float(w.detach().mean())
         return self.proj(w * rgb + (1 - w) * ir)
+
+    def gate_stats(self, x: torch.Tensor) -> tuple[float, float]:
+        """Return ``(mean, std)`` of the RGB gate weight for concatenated input ``x`` without touching forward state."""
+        with torch.no_grad():
+            w = self.gate(x).sigmoid()
+            return float(w.mean()), float(w.std())
 
     def __repr__(self) -> str:
         """Return a readable representation including the single-modality channels."""
         return f"{self.__class__.__name__}(c1={self.c})"
+
+
+class DiffGatedFusion(nn.Module):
+    """Difference-aware gated RGB-IR fusion with independent per-modality gates and modality dropout.
+
+    Compared with :class:`GatedFusion` this variant removes three practical limitations:
+      1. **Independent gates**: each modality gets its own sigmoid gate (not a convex ``w``/``1 - w`` split), so the
+         network can keep both modalities at full strength instead of suppressing one.
+      2. **Difference branch**: the absolute cross-modal difference ``|F_rgb - F_ir|`` is concatenated with the gated
+         features before the output projection, giving an explicit cue for where the modalities disagree.
+      3. **Modality dropout**: during training, each sample independently drops RGB or IR with total probability ``p``
+         (``p / 2`` each), forcing the fused representation to rely on either modality and discouraging gate collapse.
+
+    Optional **FDG-lite** (``fdg=True``): the difference branch is modulated by a signed high-frequency gate. At P3,
+    ``|F_rgb - F_ir|`` is ~99% low-frequency energy (per-image / coarse bias) while the high-frequency part carries
+    most of the object-localised contrast; a 1-level Haar DWT separates the high-frequency subbands, an energy
+    confidence down-weights noise-only positions, and a zero-initialised 1x1 head produces a bounded ``tanh`` gate
+    ``1 + gamma * tanh(head(cue))`` applied per position and channel to the difference channels only. Low-frequency
+    content is kept untouched and the gate starts at zero, so ``fdg=True`` is exactly the plain variant at init.
+
+    Attributes:
+        c (int): Channels of a single modality.
+        p (float): Total per-sample modality-dropout probability used only while training.
+
+    Examples:
+        >>> m = DiffGatedFusion(64)
+        >>> m(torch.zeros(1, 128, 80, 80)).shape
+        torch.Size([1, 64, 80, 80])
+        >>> DiffGatedFusion(64, fdg=True)(torch.zeros(1, 128, 80, 80)).shape
+        torch.Size([1, 64, 80, 80])
+    """
+
+    # Class-level defaults so checkpoints pickled before the ablation switches were introduced still load and run.
+    use_diff = True
+    indep = True
+    fdg = False
+    fdg_gamma = 0.5
+    fdg_eps = 1e-6
+    gate_norm = False
+
+    def __init__(
+        self,
+        c1: int,
+        p: float = 0.1,
+        use_diff: bool = True,
+        indep: bool = True,
+        fdg: bool = False,
+        fdg_gamma: float = 0.5,
+        gate_norm: bool = False,
+    ):
+        """Initialize the gates, difference-aware projection, optional FDG-lite gate head and dropout probability.
+
+        Args:
+            c1 (int): Channels of a single modality, i.e. half of the concatenated input channels.
+            p (float): Total probability of dropping one modality per sample during training (split evenly).
+            use_diff (bool): Whether to append the explicit difference branch ``|F_rgb - F_ir|`` (ablation switch).
+            indep (bool): Whether to use two independent sigmoid gates; ``False`` falls back to the complementary
+                ``w`` / ``1 - w`` gate (ablation switch).
+            fdg (bool): Whether to enable the FDG-lite high-frequency confidence gate on the difference branch
+                (zero-initialised: identical to ``fdg=False`` at initialization). Ignored when ``use_diff=False``.
+            fdg_gamma (float): Maximum relative modulation of the difference channels by the signed gate
+                (bounded in ``[1 - gamma, 1 + gamma]``; default 0.5).
+            gate_norm (bool): Whether to instance-normalise the concatenated features before the gate conv. The raw
+                P3 features have magnitudes in the hundreds, which drives the gate logits to +-300, saturates the
+                sigmoid (97% of pixels at 0/1) and kills its gradient; normalising keeps the logits O(1) so the
+                gates stay smooth and trainable.
+        """
+        super().__init__()
+        self.c = c1
+        self.p = float(p)
+        self.use_diff = bool(use_diff)
+        self.indep = bool(indep)
+        self.fdg = bool(fdg)
+        self.fdg_gamma = float(fdg_gamma)
+        self.gate_norm = bool(gate_norm)
+        self.gate = nn.Conv2d(2 * c1, 2 * c1 if self.indep else c1, 1)  # independent gates or one complementary gate
+        nn.init.zeros_(self.gate.bias)
+        self.out = Conv((3 if self.use_diff else 2) * c1, c1, 1)  # [gated RGB, gated IR, (|RGB - IR|)] -> fused
+        if self.fdg and self.use_diff:
+            # 1 -> c channel head on the confidence-weighted high-frequency difference cue; zero-init = identity.
+            self.fdg_head = nn.Conv2d(1, c1, 1, bias=False)
+            nn.init.zeros_(self.fdg_head.weight)
+
+    def _fdg_gate(self, diff: torch.Tensor) -> torch.Tensor:
+        """Return the signed high-frequency difference gate of shape ``(B, c, H, W)`` in ``(-1, 1)``.
+
+        Uses one level of 2x2 Haar DWT on the channel-wise difference map: ``LH/HL/HH`` (detail / high-frequency
+        subbands) are averaged into a half-resolution detail map, weighted by an energy confidence
+        ``E / (1 + E)`` with ``E = hf / mean(hf)`` so near-inactive positions are suppressed, upsampled back to the
+        feature resolution and passed through the zero-initialised 1x1 head and ``tanh``.
+        """
+        h, w = diff.shape[-2:]
+        pad = (w % 2, h % 2)
+        dp = F.pad(diff, (0, pad[0], 0, pad[1]), mode="replicate") if any(pad) else diff
+        a, b, c, d = dp[..., 0::2, 0::2], dp[..., 0::2, 1::2], dp[..., 1::2, 0::2], dp[..., 1::2, 1::2]
+        lh = 0.5 * (a - b + c - d)
+        hl = 0.5 * (a + b - c - d)
+        hh = 0.5 * (a - b - c + d)
+        hf = (lh.abs() + hl.abs() + hh.abs()) / 3.0
+        hfm = hf.mean(1, keepdim=True)  # (B, 1, H/2, W/2) channel-averaged detail energy
+        energy = hfm / (hfm.mean(dim=(2, 3), keepdim=True) + self.fdg_eps)
+        cue = hfm * (energy / (1.0 + energy))
+        if (cue.shape[-2], cue.shape[-1]) != (h, w):
+            cue = F.interpolate(cue, size=(h, w), mode="bilinear", align_corners=False)
+        return torch.tanh(self.fdg_head(cue))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Fuse concatenated [RGB, IR] features of shape (B, 2c, H, W) into (B, c, H, W)."""
+        rgb, ir = x.chunk(2, 1)
+        if self.training and self.p > 0:
+            r = torch.rand(x.shape[0], 1, 1, 1, device=x.device)
+            drop_rgb = (r < self.p / 2).to(x.dtype)
+            drop_ir = ((r >= self.p / 2) & (r < self.p)).to(x.dtype)
+            keep = torch.cat(
+                [(1 - drop_rgb).expand(-1, self.c, 1, 1), (1 - drop_ir).expand(-1, self.c, 1, 1)], dim=1
+            )
+            rgb, ir = rgb * keep[:, : self.c], ir * keep[:, self.c :]
+        z = torch.cat((rgb, ir), 1)
+        if self.gate_norm:
+            z = F.instance_norm(z.float()).to(z.dtype)  # per-sample channel standardisation keeps gate logits O(1)
+        g = self.gate(z)
+        if self.indep:
+            g_rgb, g_ir = g.chunk(2, 1)
+            gated_rgb = g_rgb.sigmoid() * rgb
+            gated_ir = g_ir.sigmoid() * ir
+        else:
+            w = g.sigmoid()
+            gated_rgb = w * rgb
+            gated_ir = (1 - w) * ir
+        if self.use_diff:
+            diff = (rgb - ir).abs()
+            head = getattr(self, "fdg_head", None)
+            if head is not None:
+                diff = diff * (1.0 + float(getattr(self, "fdg_gamma", 0.5)) * self._fdg_gate(diff))
+            return self.out(torch.cat((gated_rgb, gated_ir, diff), 1))
+        return self.out(torch.cat((gated_rgb, gated_ir), 1))
+
+    def gate_stats(self, x: torch.Tensor) -> tuple[float, float]:
+        """Return ``(mean, std)`` of the RGB gate weight for concatenated input ``x``."""
+        with torch.no_grad():
+            z = F.instance_norm(x.float()).to(x.dtype) if self.gate_norm else x
+            g = self.gate(z)
+            w = (g.chunk(2, 1)[0] if self.indep else g).sigmoid()
+            return float(w.mean()), float(w.std())
+
+    def __repr__(self) -> str:
+        """Return a readable representation including channels, dropout probability and ablation switches."""
+        return (
+            f"{self.__class__.__name__}(c1={self.c}, p={self.p}, use_diff={self.use_diff}, "
+            f"indep={self.indep}, fdg={getattr(self, 'fdg', False)}, gamma={getattr(self, 'fdg_gamma', 0.5)}, "
+            f"gate_norm={getattr(self, 'gate_norm', False)})"
+        )
+
+
+class IRRefineFusion(nn.Module):
+    """Lightweight P4 refinement of the fused single stream with an IR bypass.
+
+    The main P4 feature ``main`` (already fused at P3 and carried by the shared single-stream backbone) is refined by a
+    parallel IR feature ``ir`` computed directly from the IR P3 stem through one stride-2 convolution. Two zero-initialised
+    branches start as an exact identity and learn a bounded residual correction:
+
+    * a low-rank channel gate ``alpha = tanh(W2 SiLU(W1 IN([main, ir])))`` mixing ``ir`` into ``main`` per channel,
+      where ``IN`` is per-sample instance normalisation so the logits stay O(1) (the raw P4 features have magnitudes in
+      the hundreds and would otherwise saturate the activation);
+    * a normalised spatial difference prior ``dn = |main - ir| / mean(|main - ir|)`` projected to channels by a 1x1
+      convolution, scaled by ``gamma``.
+
+    ``out = main + alpha * (ir - main) + gamma * tanh(diff_head(dn))``.
+
+    Args:
+        c1 (int): Channels of both the main and the IR bypass feature maps.
+        mid (int): Hidden width of the low-rank gate (default 64).
+        gamma (float): Maximum magnitude of the difference prior residual (default 0.5).
+    """
+
+    def __init__(self, c1: int, mid: int = 64, gamma: float = 0.5):
+        """Initialize the low-rank gate and the difference head with zero weights."""
+        super().__init__()
+        self.c = c1
+        self.mid = int(mid)
+        self.gamma = float(gamma)
+        self.gate = nn.Sequential(
+            nn.Conv2d(2 * c1, self.mid, 1, bias=False),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(self.mid, c1, 1),
+        )
+        nn.init.zeros_(self.gate[-1].weight)
+        nn.init.zeros_(self.gate[-1].bias)
+        self.diff_head = nn.Conv2d(1, c1, 1, bias=False)
+        nn.init.zeros_(self.diff_head.weight)
+
+    def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
+        """Refine ``main`` with the IR bypass feature: inputs are ``[main, ir]`` of shape (B, c, H, W)."""
+        main, ir = x
+        z = torch.cat((main, ir), 1)
+        zn = F.instance_norm(z.float()).to(z.dtype)
+        alpha = torch.tanh(self.gate(zn))  # zero at init -> identity
+        out = main + alpha * (ir - main)
+        d = (main - ir).abs().mean(1, keepdim=True)
+        dn = d / (d.mean(dim=(2, 3), keepdim=True) + 1e-6)
+        out = out + self.gamma * torch.tanh(self.diff_head(dn))
+        return out
+
+    def __repr__(self) -> str:
+        """Return a readable representation with channels, gate width and residual scale."""
+        return f"{self.__class__.__name__}(c1={self.c}, mid={self.mid}, gamma={self.gamma})"
+
+
+class SRReconGate(nn.Module):
+    """Self-reconstruction guided gating of the fused P3 feature (SR-TOD inspired, dual RGB/IR reconstruction).
+
+    A lightweight decoder reconstructs the RGB and IR inputs from the fused P3 feature at ``imgsz / 4`` resolution.
+    The per-modality reconstruction errors ``D_rgb = mean_c |RGB_rec - RGB|`` and ``D_ir = mean_c |IR_rec - IR|``
+    are pooled back to the P3 resolution and passed to a difference-guided feature enhancement (DGFE) module: the
+    normalised error maps are softly binarised with a learnable threshold, summarised by channel pooling, and mapped
+    by a small MLP plus a 1x1 conv into a per-pixel, per-channel multiplicative gate. Because the last layer of the
+    DGFE is zero-initialised, the gate starts at exactly 1 and the module is an identity at initialisation.
+
+    During training the module also stores the reconstruction loss ``MSE(RGB_rec, RGB) + MSE(IR_rec, IR)`` in
+    ``_aux_loss`` (cleared by the model loss after it is added to the detection loss), so no dataset change is needed.
+
+    Args:
+        c1 (int): Channels of the fused P3 feature.
+        mid (int): Hidden width of the shared decoder trunk (default 96).
+        recon_w (float): Weight of the reconstruction auxiliary loss relative to the detection loss (default 0.5).
+        hidden (int): Hidden width of the DGFE channel-pooling MLP (default 32).
+        tau (float): Initial value of the learnable soft-binarisation threshold on the normalised difference maps.
+    """
+
+    def __init__(self, c1: int, mid: int = 96, recon_w: float = 0.5, hidden: int = 32, tau: float = 0.5):
+        """Initialize the dual reconstruction decoder and the zero-initialised DGFE gate."""
+        super().__init__()
+        self.c = c1
+        self.mid = int(mid)
+        self.recon_w = float(recon_w)
+        self._aux_loss = None
+        head_ch = max(self.mid // 2, 16)
+        self.trunk = nn.Sequential(Conv(c1, self.mid, 1), Conv(self.mid, self.mid, 3))
+        self.up = Conv(self.mid, self.mid, 3)
+        self.rgb_head = nn.Sequential(Conv(self.mid, head_ch, 3), nn.Conv2d(head_ch, 3, 1))
+        self.ir_head = nn.Sequential(Conv(self.mid, head_ch, 3), nn.Conv2d(head_ch, 3, 1))
+        for head in (self.rgb_head, self.ir_head):
+            nn.init.zeros_(head[-1].weight)
+            nn.init.zeros_(head[-1].bias)  # sigmoid(0) = 0.5: starts at the mean grey level
+        self.tau = nn.Parameter(torch.tensor(float(tau)))
+        self.raw_temp = nn.Parameter(torch.tensor(math.log(math.expm1(9.0))))  # softplus(.) + 1 = 10 sharpness
+        self.dgfe_spatial = nn.Conv2d(4, c1, 1)
+        nn.init.zeros_(self.dgfe_spatial.weight)
+        nn.init.zeros_(self.dgfe_spatial.bias)
+        self.dgfe_mlp = nn.Sequential(nn.Linear(4, hidden), nn.SiLU(inplace=True), nn.Linear(hidden, c1))
+        nn.init.zeros_(self.dgfe_mlp[-1].weight)
+        nn.init.zeros_(self.dgfe_mlp[-1].bias)
+
+    def _reconstruct(self, feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode the fused P3 feature into RGB and IR images at twice the P3 resolution."""
+        f = self.trunk(feat)
+        f = F.interpolate(f, scale_factor=2, mode="bilinear", align_corners=False)
+        f = self.up(f)
+        return torch.sigmoid(self.rgb_head(f)), torch.sigmoid(self.ir_head(f))
+
+    def _dgfe(self, d: torch.Tensor) -> torch.Tensor:
+        """Return the DGFE multiplicative gate ``(B, c, H, W)`` in ``(0, 2)`` from the two difference maps."""
+        dn = d / (d.mean(dim=(2, 3), keepdim=True) + 1e-6)  # scale-invariant error, mean 1 per map and sample
+        temp = (F.softplus(self.raw_temp) + 1.0).to(d.dtype)
+        m = torch.sigmoid(temp * (dn - self.tau.to(d.dtype)))  # soft binarisation with learnable threshold
+        desc = torch.cat((dn, m), 1)  # (B, 4, H, W): [D_rgb, D_ir, mask_rgb, mask_ir]
+        logit = self.dgfe_spatial(desc) + self.dgfe_mlp(desc.mean(dim=(2, 3)))[..., None, None]
+        return 2.0 * torch.sigmoid(logit)
+
+    def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
+        """Gate the fused P3 feature with DGFE; inputs are ``[feat (B, c, H, W), img (B, 6, 4H, 4W)]``."""
+        feat, img = x
+        rgb_rec, ir_rec = self._reconstruct(feat)
+        h, w = rgb_rec.shape[-2:]
+        tgt = F.avg_pool2d(img.float(), kernel_size=img.shape[-2] // h)
+        rgb_t, ir_t = tgt[:, :3], tgt[:, 3:]
+        rgb_f, ir_f = rgb_rec.float(), ir_rec.float()
+        recon = F.mse_loss(rgb_f, rgb_t) + F.mse_loss(ir_f, ir_t)
+        if self.training and torch.is_grad_enabled():
+            self._aux_loss = recon
+        d = torch.cat(((rgb_f - rgb_t).abs().mean(1, keepdim=True), (ir_f - ir_t).abs().mean(1, keepdim=True)), 1)
+        if d.shape[-2:] != feat.shape[-2:]:
+            d = F.adaptive_avg_pool2d(d, feat.shape[-2:])
+        gate = self._dgfe(d.to(feat.dtype))
+        return feat * gate.to(feat.dtype)
+
+    def __repr__(self) -> str:
+        """Return a readable representation including channels, decoder width and auxiliary loss weight."""
+        return f"{self.__class__.__name__}(c1={self.c}, mid={self.mid}, recon_w={self.recon_w})"
+
+
+
+class DySample(nn.Module):
+    """Content-aware dynamic upsampling (DySample, CVPR 2024).
+
+    Instead of nearest-neighbour interpolation, which copies pixels (and therefore the errors/aliasing of low-resolution
+    features) into the upsampled map, DySample predicts a small per-pixel sampling offset with a 1x1 convolution and
+    resamples the input with bilinear grid sampling at the learned sub-pixel positions. It has very few parameters
+    (a single 1x1 conv with ``2 * groups * scale ** 2`` output channels) and is channel-preserving, so it is a drop-in
+    replacement for ``nn.Upsample`` in the PAN-FPN top-down path. Because the offset conv is initialized to zero, the
+    initial sampling grid is the regular sub-pixel grid, i.e. the layer starts as a (bilinear) upsampler and smoothly
+    adapts to the features during training.
+
+    Reference:
+        Liu et al., "Learning to Upsample by Learning to Sample", ICCV 2024. https://arxiv.org/abs/2308.15085
+
+    Args:
+        c1 (int): Number of input (and output) channels.
+        scale (int): Upsampling factor (default 2).
+        groups (int): Number of channel groups, each with its own sampling offsets (default 4).
+
+    Examples:
+        >>> m = DySample(128, 2)
+        >>> m(torch.randn(1, 128, 40, 40)).shape
+        torch.Size([1, 128, 80, 80])
+    """
+
+    def __init__(self, c1: int, scale: int = 2, groups: int = 4):
+        """Initialize the offset predictor and the regular sub-pixel sampling grid."""
+        super().__init__()
+        assert scale >= 1, f"scale must be >= 1, got {scale}"
+        assert c1 >= groups and c1 % groups == 0, f"c1={c1} must be divisible by groups={groups}"
+        self.c = c1
+        self.scale = int(scale)
+        self.groups = int(groups)
+        out_channels = 2 * self.groups * self.scale**2
+        self.offset = nn.Conv2d(c1, out_channels, 1)
+        nn.init.zeros_(self.offset.weight)
+        nn.init.zeros_(self.offset.bias)
+        # Regular sub-pixel grid in input-pixel units, e.g. scale=2 -> [(-0.25, 0.25), (0.25, -0.25)].
+        h = torch.arange((-self.scale + 1) / 2, (self.scale - 1) / 2 + 1, dtype=torch.float32) / self.scale
+        init = torch.stack(torch.meshgrid(h, h, indexing="ij")).repeat(1, self.groups, 1).reshape(1, -1, 1, 1)
+        self.register_buffer("init_pos", init)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Upsample ``x`` by ``scale`` with learned sub-pixel sampling offsets."""
+        dtype = x.dtype
+        b, _, h, w = x.shape
+        offset = self.offset(x).to(dtype)  # (B, 2 * groups * scale^2, H, W)
+        offset = offset * 0.25 + self.init_pos.to(dtype)  # (B, 2, groups * scale^2, H, W)
+        offset = offset.view(b, 2, -1, h, w)
+
+        coords_h = torch.arange(h, device=x.device, dtype=dtype) + 0.5
+        coords_w = torch.arange(w, device=x.device, dtype=dtype) + 0.5
+        coords = torch.stack(torch.meshgrid(coords_w, coords_h, indexing="ij")).transpose(1, 2)  # (2, H, W)
+        coords = coords.unsqueeze(0).unsqueeze(2)  # (1, 2, 1, H, W); channel 0 = x, channel 1 = y in pixel units
+        normalizer = x.new_tensor([w, h], dtype=dtype).view(1, 2, 1, 1, 1)
+        coords = 2 * (coords + offset) / normalizer - 1  # normalize to [-1, 1] for grid_sample
+        s = self.scale
+        coords = F.pixel_shuffle(coords.reshape(b, -1, h, w), s)  # (B, 2 * groups, sH, sW)
+        coords = coords.view(b, 2, -1, s * h, s * w).permute(0, 2, 3, 4, 1).contiguous().flatten(0, 1)
+        out = F.grid_sample(
+            x.reshape(b * self.groups, -1, h, w),
+            coords,
+            mode="bilinear",
+            align_corners=False,
+            padding_mode="border",
+        )
+        return out.view(b, -1, s * h, s * w)
+
+    def __repr__(self) -> str:
+        """Return a readable representation including channels, scale and groups."""
+        return f"{self.__class__.__name__}(c1={self.c}, scale={self.scale}, groups={self.groups})"
+
+
+
+class WeightedFusionConcat(nn.Module):
+    """BiFPN fast-normalised weighted fusion with AFPN adaptive spatial weights, followed by channel concatenation.
+
+    Drop-in replacement for ``Concat`` along the PAN-FPN neck. Two complementary re-weightings are applied to every
+    branch before concatenating along the channel dimension:
+
+    1. BiFPN fast normalised fusion (Tan et al., EfficientDet): a learnable scalar ``v_i`` per branch, with
+       ``w_i = N * ReLU(v_i) / (sum_j ReLU(v_j) + eps)`` so the weights are positive, normalised and average to 1
+       (the layer therefore reduces exactly to plain ``Concat`` at initialisation when all ``v_i = 1``).
+    2. AFPN adaptive spatial fusion (Yang et al., AFPN): a zero-initialised 1x1 convolution per branch predicts a
+       single-channel spatial logit; the logits are softmax-normalised across branches and rescaled by ``N`` so the
+       per-pixel weight maps also start at exactly 1 and later let the network decide, pixel by pixel, which scale
+       (e.g. high-resolution P3 detail vs. upsampled P4 semantics) should dominate at each position.
+
+    Output channels are the sum of all branch channels, so the following ``C3k2`` is unchanged.
+
+    Args:
+        channels (list[int]): Number of channels of every input branch.
+        eps (float): Numerical stabiliser for the normalised scalar weights.
+
+    Examples:
+        >>> m = WeightedFusionConcat([128, 128])
+        >>> y = m([torch.randn(1, 128, 40, 40), torch.randn(1, 128, 40, 40)])
+        >>> y.shape
+        torch.Size([1, 256, 40, 40])
+    """
+
+    def __init__(self, channels: list[int] | tuple[int, ...], eps: float = 1e-4):
+        """Initialise identity-equivalent weights and zero-initialised spatial logits."""
+        super().__init__()
+        self.channels = [int(c) for c in channels]
+        self.eps = float(eps)
+        # BiFPN scalar fusion weights (raw logits, ReLU + normalise in forward).
+        self.weight = nn.Parameter(torch.ones(len(self.channels)))
+        # AFPN spatial logits: one zero-initialised 1x1 conv per branch -> 1-channel map.
+        self.spatial = nn.ModuleList()
+        for c in self.channels:
+            conv = nn.Conv2d(c, 1, 1)
+            nn.init.zeros_(conv.weight)
+            nn.init.zeros_(conv.bias)
+            self.spatial.append(conv)
+
+    def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
+        """Scale every branch with its scalar and spatial weights, then concatenate along channels."""
+        n = len(x)
+        v = self.weight.clamp(min=0.0)
+        w = n * v / (v.sum() + self.eps)  # mean ~1 at init (all ones)
+        logits = torch.cat([g(xi).float() for g, xi in zip(self.spatial, x)], dim=1)  # (B, N, H, W)
+        maps = n * torch.softmax(logits, dim=1)  # (B, N, H, W), ~1 per branch at init
+        outs = []
+        for i, xi in enumerate(x):
+            scale = w[i].to(xi.dtype) * maps[:, i : i + 1].to(xi.dtype)
+            outs.append(xi * scale)
+        return torch.cat(outs, dim=1)
+
+    def __repr__(self) -> str:
+        """Return a readable representation including the branch channel list."""
+        return f"{self.__class__.__name__}(channels={self.channels})"
 
 
 class ADD(nn.Module):

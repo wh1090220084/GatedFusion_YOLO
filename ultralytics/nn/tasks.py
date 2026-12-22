@@ -56,6 +56,11 @@ from ultralytics.nn.modules import (
     Depth,
     Detect,
     Detect26_ATAH,
+    DiffGatedFusion,
+    IRRefineFusion,
+    SRReconGate,
+    DySample,
+    WeightedFusionConcat,
     DWConv,
     DWConvTranspose2d,
     Focus,
@@ -477,7 +482,19 @@ class BaseModel(torch.nn.Module):
 
         if preds is None:
             preds = self.forward(batch["img"])
-        return self.criterion(preds, batch)
+        loss, loss_items = self.criterion(preds, batch)
+        # Auxiliary self-reconstruction loss stored by SRReconGate during the forward pass (training only).
+        aux = None
+        for m in self.model if isinstance(self.model, torch.nn.Sequential) else ():
+            aux_loss = getattr(m, "_aux_loss", None)
+            if aux_loss is not None:
+                m._aux_loss = None
+                if getattr(m, "recon_w", 0.0) > 0.0:
+                    aux = aux_loss * float(m.recon_w) * batch["img"].shape[0]
+                loss_items = {**loss_items, "recon_loss": aux_loss.detach().float()}
+        if aux is not None:
+            loss = torch.cat((loss.reshape(-1), aux.reshape(1)))
+        return loss, loss_items
 
     def init_criterion(self):
         """Initialize the loss criterion for the BaseModel."""
@@ -2234,6 +2251,22 @@ def parse_model(d, ch, verbose=True):
         elif m is GatedFusion:
             c2 = ch[f] // 2  # fused output is a single stream of one modality's channels
             args = [c2]  # single-modality channels
+        elif m is DiffGatedFusion:
+            c2 = ch[f] // 2  # fused output is a single stream of one modality's channels
+            args = [c2, *args[1:]]  # optional modality-dropout probability from YAML, e.g. [256, 0.1]
+        elif m is IRRefineFusion:
+            c2 = ch[f[0]]  # main and IR bypass share the P4 channel width; YAML args are [mid, gamma]
+            args = [c2, *args]
+        elif m is SRReconGate:
+            c2 = ch[f[0]]  # gated fused P3 keeps its channel width; YAML args are [mid, recon_w]
+            args = [c2, *args]
+        elif m is DySample:
+            c2 = ch[f]  # channel-preserving upsampler; YAML args are [scale] or [scale, groups]
+            args = [c2, *args]
+        elif m is WeightedFusionConcat:
+            chs = [ch[x] for x in f]  # per-branch channels; output is their concatenation
+            c2 = sum(chs)
+            args = [chs, *args]
         elif m is ModalSlice:
             c2 = ch[f] // 2  # one modality half
         elif m is ADD:
