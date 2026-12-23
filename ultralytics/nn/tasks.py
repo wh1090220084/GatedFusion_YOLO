@@ -72,6 +72,7 @@ from ultralytics.nn.modules import (
     ImagePoolingAttn,
     Index,
     LRPCHead,
+    ModalityDropout,  # noqa: F401 - resolved by parse_model
     ModalSlice,
     Pose,
     Pose26,

@@ -57,6 +57,7 @@ __all__ = (
     "HGBlock",
     "HGStem",
     "ImagePoolingAttn",
+    "ModalityDropout",
     "ModalSlice",
     "Proto",
     "RepC3",
@@ -2136,6 +2137,26 @@ class RealNVP(nn.Module):
         return -0.5 * (z.float() ** 2).sum(-1) - math.log(2 * math.pi) + log_det
 
 
+def _drop_modality(x: torch.Tensor, p: float) -> torch.Tensor:
+    """Zero either half of a paired tensor with mutually exclusive probabilities p/2."""
+    r = torch.rand(x.shape[0], 1, 1, 1, device=x.device)
+    rgb, ir = x.chunk(2, 1)
+    return torch.cat((rgb * (r >= p / 2), ir * ((r < p / 2) | (r >= p))), 1)
+
+
+class ModalityDropout(nn.Module):
+    """Randomly remove one sensor before the two encoders during training."""
+
+    def __init__(self, p: float):
+        """Set the total probability of dropping one of the two input streams."""
+        super().__init__()
+        self.p = p
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Return paired images with both streams intact during inference."""
+        return _drop_modality(x, self.p) if self.training else x
+
+
 class ModalSlice(nn.Module):
     """Select one modality half of a concatenated two-modality tensor.
 
@@ -2386,16 +2407,10 @@ class DiffGatedFusion(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Fuse concatenated [RGB, IR] features of shape (B, 2c, H, W) into (B, c, H, W)."""
-        rgb, ir = x.chunk(2, 1)
         if self.training and self.p > 0:
-            r = torch.rand(x.shape[0], 1, 1, 1, device=x.device)
-            drop_rgb = (r < self.p / 2).to(x.dtype)
-            drop_ir = ((r >= self.p / 2) & (r < self.p)).to(x.dtype)
-            keep = torch.cat(
-                [(1 - drop_rgb).expand(-1, self.c, 1, 1), (1 - drop_ir).expand(-1, self.c, 1, 1)], dim=1
-            )
-            rgb, ir = rgb * keep[:, : self.c], ir * keep[:, self.c :]
-        z = torch.cat((rgb, ir), 1)
+            x = _drop_modality(x, self.p)
+        rgb, ir = x.chunk(2, 1)
+        z = x
         if self.gate_norm:
             z = F.instance_norm(z.float()).to(z.dtype)  # per-sample channel standardisation keeps gate logits O(1)
         g = self.gate(z)

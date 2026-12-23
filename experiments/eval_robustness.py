@@ -33,9 +33,9 @@ def _make_patch(cond: str):
             return x
         x = x.clone()
         if cond == "no_ir":
-            x[:, 3:6] = 0
+            x.chunk(2, 1)[1].zero_()
         elif cond == "no_rgb":
-            x[:, 0:3] = 0
+            x.chunk(2, 1)[0].zero_()
         elif cond == "shift8":
             x[:, 3:6] = torch.nn.functional.pad(x[:, 3:6, :, :-8], (8, 0))
         elif cond == "noise_rgb":
@@ -50,33 +50,30 @@ def _make_patch(cond: str):
 def run_one(name, weight, data, cond, split, batch, workers) -> dict:
     model = YOLO(str(ROOT / weight))
     inner = model.model
-    patch = _make_patch(cond)
-
-    calls = 0
+    targets = [inner]
+    if cond in ("no_rgb_masked", "no_ir_masked"):
+        assert type(inner.model[12]).__name__ == "DiffGatedFusion"
+        targets.append(inner.model[12])
+    patch = _make_patch(cond.split("_masked")[0])
+    calls = set()
 
     def pre_hook(mod, args):
-        nonlocal calls
-        calls += 1
-        if len(args) == 0 or not torch.is_tensor(args[0]):
-            return None
-        return (patch(args[0]),) + tuple(args[1:])
+        calls.add(type(mod))
+        return (patch(args[0]),) + args[1:]
 
     def check_input(validator):
-        assert calls > 0, "Input perturbation was not applied"
+        assert calls == {type(target) for target in targets}, "A perturbation hook did not run"
 
-    def reset_count(validator):
-        nonlocal calls
-        calls = 0
-
-    model.add_callback("on_val_batch_start", reset_count)
+    model.add_callback("on_val_batch_start", lambda validator: calls.clear())
     model.add_callback("on_val_batch_end", check_input)
-    handle = inner.register_forward_pre_hook(pre_hook)
+    handles = [target.register_forward_pre_hook(pre_hook) for target in targets]
     r = model.val(
         data=str(ROOT / data), split=split, imgsz=640, batch=batch, workers=workers, plots=False, device=0,
         project=str(ROOT / "runs/eval"), name=f"robust_{name}_{cond}_{split}", exist_ok=True, verbose=False,
     )
     rd = {k: float(v) for k, v in r.results_dict.items()}
-    handle.remove()
+    for handle in handles:
+        handle.remove()
     print(f"[{name}/{cond}] " + ", ".join(f"{k.split('/')[-1]}={v:.4f}" for k, v in rd.items()), flush=True)
     return {"name": name, "cond": cond, "split": split, "results_dict": rd}
 
