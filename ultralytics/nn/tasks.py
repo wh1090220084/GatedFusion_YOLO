@@ -74,6 +74,8 @@ from ultralytics.nn.modules import (
     LRPCHead,
     ModalityDropout,  # noqa: F401 - resolved by parse_model
     ModalSlice,
+    ReliabilityConcat,
+    SensorCorruption,  # noqa: F401 - YAML module
     Pose,
     Pose26,
     RepC3,
@@ -2244,6 +2246,8 @@ def parse_model(d, ch, verbose=True):
             c2 = args[1] if args[3] else args[1] * 4
         elif m is torch.nn.BatchNorm2d:
             args = [ch[f]]
+        elif m is ReliabilityConcat:
+            c2 = ch[f[0]] + ch[f[1]]
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
         elif m is CIFusion:

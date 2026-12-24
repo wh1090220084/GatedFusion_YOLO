@@ -59,6 +59,8 @@ __all__ = (
     "ImagePoolingAttn",
     "ModalityDropout",
     "ModalSlice",
+    "ReliabilityConcat",
+    "SensorCorruption",
     "Proto",
     "RepC3",
     "RepNCSPELAN4",
@@ -2155,6 +2157,58 @@ class ModalityDropout(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return paired images with both streams intact during inference."""
         return _drop_modality(x, self.p) if self.training else x
+
+
+class SensorCorruption(nn.Module):
+    """Train with mutually exclusive outages, local occlusion, low contrast and infrared displacement."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Corrupt one sensor in each selected training pair, preserving visible-frame labels."""
+        if not self.training:
+            return x
+        b, _, h, w = x.shape
+        event = torch.randint(20, (b, 1, 1, 1), device=x.device)
+        cx, cy = torch.rand(2, b, 1, 1, 1, device=x.device) * 0.6 + 0.2
+        patch = ((torch.arange(w, device=x.device) / w - cx).abs() < 0.2) & (
+            (torch.arange(h, device=x.device)[:, None] / h - cy).abs() < 0.2
+        )
+        rgb, ir = x.chunk(2, 1)
+        streams = []
+        for i, stream in enumerate((rgb, ir)):
+            missing = (event == i) | ((event == i + 2) & patch)
+            low = (stream - 0.5) * 0.25 + 0.5
+            streams.append(torch.where(event == i + 4, low, stream).masked_fill(missing, 0))
+        for code, dx in ((6, 4), (7, -4), (8, 12), (9, -12)):
+            streams[1] = torch.where(event == code, F.pad(ir, (dx, -dx)), streams[1])
+        return torch.cat(streams, 1)
+
+
+class ReliabilityConcat(nn.Module):
+    """Suppress zero-filled sensors and optionally learn local weights for the two stride-eight streams."""
+
+    def __init__(self, learned: bool = True):
+        """Initialize the local modulation at unity so both variants start with the same masking rule."""
+        super().__init__()
+        self.score = None
+        if learned:
+            # Preserve the initialization of downstream layers in the matched control.
+            with torch.random.fork_rng(devices=[]):
+                self.score = nn.Sequential(nn.Conv2d(6, 16, 3, padding=1), nn.SiLU(), nn.Conv2d(16, 2, 1))
+            nn.init.zeros_(self.score[-1].weight)
+            nn.init.zeros_(self.score[-1].bias)
+
+    def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
+        """Use local image statistics and encoder responses to modulate each stream before differencing."""
+        rgb, ir, image = x
+        intensity = image.float().reshape(image.shape[0], 2, 3, *image.shape[-2:]).mean(2)
+        mean = F.avg_pool2d(intensity, 8)
+        scale = (mean.amax((2, 3), keepdim=True) > 0).to(rgb.dtype)
+        if self.score is not None:
+            variance = (F.avg_pool2d(intensity.square(), 8) - mean.square()).clamp_min(0)
+            response = torch.cat([f.abs().mean(1, keepdim=True) for f in (rgb, ir)], 1)
+            desc = torch.cat((mean, variance, response), 1).to(rgb.dtype)
+            scale = scale * (2 * self.score(desc).sigmoid())
+        return torch.cat((rgb * scale[:, :1], ir * scale[:, 1:]), 1)
 
 
 class ModalSlice(nn.Module):

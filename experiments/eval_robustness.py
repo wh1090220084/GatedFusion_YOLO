@@ -38,10 +38,21 @@ def _make_patch(cond: str):
             x.chunk(2, 1)[0].zero_()
         elif cond == "shift8":
             x[:, 3:6] = torch.nn.functional.pad(x[:, 3:6, :, :-8], (8, 0))
+        elif cond == "shift_y8":
+            x[:, 3:6] = torch.nn.functional.pad(x[:, 3:6], (0, 0, 8, -8))
+        elif cond in ("patch_rgb", "patch_ir", "contrast_rgb", "contrast_ir"):
+            stream = x[:, :3] if cond.endswith("rgb") else x[:, 3:]
+            if cond.startswith("patch"):
+                h, w = x.shape[-2:]
+                stream[:, :, h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = 0
+            else:
+                stream.sub_(0.5).mul_(0.1).add_(0.5)
         elif cond == "noise_rgb":
             x[:, 0:3] = (x[:, 0:3] + 0.15 * torch.randn_like(x[:, 0:3])).clamp(0, 1)
         elif cond == "noise_ir":
             x[:, 3:6] = (x[:, 3:6] + 0.15 * torch.randn_like(x[:, 3:6])).clamp(0, 1)
+        else:
+            raise ValueError(cond)
         return x
 
     return patch
